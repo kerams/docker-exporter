@@ -12,8 +12,7 @@ pub struct Config {
     port: u16,
     min_log_level: LevelFilter,
     pub collect_image_metrics: bool,
-    pub collect_volume_metrics: bool,
-    pub stats_one_shot: bool
+    pub collect_volume_metrics: bool
 }
 
 impl Config {
@@ -29,8 +28,7 @@ impl Config {
             port: 9417,
             min_log_level: if Self::is_truthy(env::var("VERBOSE"), cfg!(debug_assertions)) { LevelFilter::Debug } else { LevelFilter::Info },
             collect_image_metrics: Self::is_truthy(env::var("COLLECT_IMAGE_METRICS"), cfg!(debug_assertions)),
-            collect_volume_metrics: Self::is_truthy(env::var("COLLECT_VOLUME_METRICS"), cfg!(debug_assertions)),
-            stats_one_shot: Self::is_truthy(env::var("DOCKER_STATS_ONE_SHOT"), false)
+            collect_volume_metrics: Self::is_truthy(env::var("COLLECT_VOLUME_METRICS"), cfg!(debug_assertions))
         }
     }
 }

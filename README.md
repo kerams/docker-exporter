@@ -17,7 +17,6 @@ Configuration via environment variables:
 - `VERBOSE` - enables verbose logging (off by default)
 - `COLLECT_VOLUME_METRICS` - enables volume metrics collection (off by default)
 - `COLLECT_IMAGE_METRICS` - enables image metrics collection (off by default)
-- `DOCKER_STATS_ONE_SHOT` - requests container stats with `one-shot=true`, so Docker returns them without waiting for a second sample; faster scrapes with many containers (off by default)
 
 To run the exporter, use docker-compose.yml:
 
@@ -31,7 +30,6 @@ version: '3.7'
         # VERBOSE: 'true'
         # COLLECT_VOLUME_METRICS: 'true'
         # COLLECT_IMAGE_METRICS: 'true'
-        # DOCKER_STATS_ONE_SHOT: 'true'
       ports:
         - "9417:9417"
       volumes:
