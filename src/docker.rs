@@ -173,8 +173,9 @@ pub async fn inspect_container(id: &str) -> Option<ContainerInspect> {
     get(format!("/v1.44/containers/{id}/json").as_str()).await
 }
 
-pub async fn get_container_stats(id: &str) -> Option<ContainerStats> {
-    get(format!("/v1.44/containers/{id}/stats?stream=false").as_str()).await
+pub async fn get_container_stats(id: &str, one_shot: bool) -> Option<ContainerStats> {
+    // one-shot skips the extra sampling cycle Docker uses to fill precpu_stats, which is not collected here
+    get(format!("/v1.44/containers/{id}/stats?stream=false&one-shot={one_shot}").as_str()).await
 }
 
 pub fn get_data_usage() -> impl Future<Output = Option<DataUsage>> {

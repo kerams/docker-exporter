@@ -66,7 +66,7 @@ mod trackers {
             }
         }
 
-        pub async fn update(&self) -> Option<()> {
+        pub async fn update(&self, stats_one_shot: bool) -> Option<()> {
             let inspect = docker::inspect_container(&self.id).await?;
 
             self.running_state.set(if inspect.State.Running { 1. } else if inspect.State.Restarting { 0.5 } else { 0. });
@@ -85,7 +85,7 @@ mod trackers {
                 return Some(());
             }
 
-            let stats = docker::get_container_stats(&self.id).await?;
+            let stats = docker::get_container_stats(&self.id, stats_one_shot).await?;
             self.cpu_usage.set(stats.cpu_stats.cpu_usage.total_usage as f64);
             self.cpu_capacity.set(stats.cpu_stats.system_cpu_usage as f64);
             
@@ -231,7 +231,7 @@ impl Collector {
                 }
 
                 // Containers that are removed after the list call, but before the update below, are cleaned up next time
-                let update_results = futures::future::join_all(self.container_trackers.iter().map(trackers::ContainerTracker::update)).await;
+                let update_results = futures::future::join_all(self.container_trackers.iter().map(|tracker| tracker.update(config.stats_one_shot))).await;
 
                 match update_results.iter().filter(|x| x.is_none()).count() {
                     x if x > 0 => self.probe_failures.inc_by(x as f64),
