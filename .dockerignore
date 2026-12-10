@@ -1,4 +1,3 @@
-build/
-deps/
-incremental/
-/src/
+*
+!target/x86_64-unknown-linux-musl/release/docker-exporter
+!target/aarch64-unknown-linux-musl/release/docker-exporter

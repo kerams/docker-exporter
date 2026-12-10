@@ -21,19 +21,18 @@ Configuration via environment variables:
 To run the exporter, use docker-compose.yml:
 
 ```yml
-version: '3.7'
-  services:
-    docker-exporter:
-      image: keramss/docker-exporter
-      restart: unless-stopped
-      environment:
-        # VERBOSE: 'true'
-        # COLLECT_VOLUME_METRICS: 'true'
-        # COLLECT_IMAGE_METRICS: 'true'
-      ports:
-        - "9417:9417"
-      volumes:
-        - /var/run/docker.sock:/var/run/docker.sock
+services:
+  docker-exporter:
+    image: keramss/docker-exporter
+    restart: unless-stopped
+    environment:
+      VERBOSE: 'false'
+      COLLECT_VOLUME_METRICS: 'false'
+      COLLECT_IMAGE_METRICS: 'false'
+    ports:
+      - "9417:9417"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 ```
 
 or the following command:

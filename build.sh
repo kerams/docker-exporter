@@ -1,32 +1,20 @@
 #!/bin/sh
+set -e
 
-GIT_REPO=$(basename `git rev-parse --show-toplevel`)
+GIT_REPO=$(basename "$(git rev-parse --show-toplevel)")
 GIT_COMMIT=$(git rev-parse HEAD)
 BUILD_TIME=$(date -u +"%Y-%m-%dT%H-%M-%SZ")
 IMAGE_NAME="keramss/$GIT_REPO:$BUILD_TIME"
 IMAGE_NAME_LATEST="keramss/$GIT_REPO:latest"
+BUILDER=docker-exporter
 
 cargo b -r --target x86_64-unknown-linux-musl
 cargo b -r --target aarch64-unknown-linux-musl
 
-docker build -t $IMAGE_NAME-amd64 --build-arg DIR=target/x86_64-unknown-linux-musl/release --platform linux/amd64 --label GIT_COMMIT=$GIT_COMMIT .
-docker build -t $IMAGE_NAME-arm64 --build-arg DIR=target/aarch64-unknown-linux-musl/release --platform linux/arm64 --label GIT_COMMIT=$GIT_COMMIT .
+docker buildx inspect "$BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDER" --driver docker-container
 
-docker push $IMAGE_NAME-amd64
-docker push $IMAGE_NAME-arm64
-
-docker rmi $IMAGE_NAME-amd64 $IMAGE_NAME-arm64
-
-docker manifest create $IMAGE_NAME \
-    --amend $IMAGE_NAME-amd64 \
-    --amend $IMAGE_NAME-arm64
-
-docker manifest create $IMAGE_NAME_LATEST \
-    --amend $IMAGE_NAME-amd64 \
-    --amend $IMAGE_NAME-arm64
-
-docker manifest push --purge $IMAGE_NAME
-docker manifest push --purge $IMAGE_NAME_LATEST
-
-yes | hub-tool tag rm $IMAGE_NAME-amd64 || true
-yes | hub-tool tag rm $IMAGE_NAME-arm64 || true
+docker buildx build --builder "$BUILDER" \
+    --platform linux/amd64,linux/arm64 \
+    --label GIT_COMMIT="$GIT_COMMIT" \
+    -t "$IMAGE_NAME" -t "$IMAGE_NAME_LATEST" \
+    --push .

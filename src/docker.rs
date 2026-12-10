@@ -111,55 +111,74 @@ mod contract {
     }
 }
 
+use std::error::Error;
 use std::future::Future;
 use std::time::Duration;
-use hyper::{body, Body, Client};
-use hyperlocal::{UnixClientExt, Uri, UnixConnector};
-use once_cell::sync::Lazy;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::HOST;
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use log::error;
-use tokio::select;
+use tokio::net::UnixStream;
 use tokio::time;
 
 pub use contract::*;
 
-static CLIENT: Lazy<Client<UnixConnector, Body>> = Lazy::new(|| { Client::unix() });
+const SOCKET: &str = "/var/run/docker.sock";
+
+// A fresh connection per request: connecting to a local socket is cheap, and with no pool nothing is held between scrapes
+async fn fetch(endpoint: &str) -> Result<(StatusCode, Bytes), Box<dyn Error + Send + Sync>> {
+    let stream = UnixStream::connect(SOCKET).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+
+    // Drives the socket I/O; it ends once the response is read and the sender is dropped
+    tokio::spawn(async move {
+        connection.await.unwrap_or(());
+    });
+
+    // HTTP/1.1 requires a Host header and Docker rejects requests without one; its value is irrelevant over a Unix socket
+    let req = Request::get(endpoint).header(HOST, "docker").body(Empty::<Bytes>::new())?;
+    let res = sender.send_request(req).await?;
+    let status = res.status();
+    let body = res.into_body().collect().await?.to_bytes();
+
+    Ok((status, body))
+}
+
+// Error bodies are logged lossily, since they need not be UTF-8, and cut short, since a whole /system/df response can be large
+fn excerpt(body: &[u8]) -> String {
+    const MAX_LEN: usize = 1024;
+    let text = String::from_utf8_lossy(&body[..body.len().min(MAX_LEN)]);
+
+    if body.len() > MAX_LEN {
+        format!("{text}... ({} bytes in total)", body.len())
+    } else {
+        text.into_owned()
+    }
+}
 
 async fn get<T: serde::de::DeserializeOwned>(endpoint: &str) -> Option<T> {
-    select! {
-        () = time::sleep(Duration::from_secs(15)) => {
+    // The timeout covers reading the body as well, not only the response headers
+    match time::timeout(Duration::from_secs(15), fetch(endpoint)).await {
+        Err(_) => {
             error!("{} timed out.", endpoint);
             None
         }
-        res = CLIENT.get(Uri::new("/var/run/docker.sock", endpoint).into()) => {
-            match res {
-                Ok(res) => {
-                    let status = res.status();
-                    
-                    match body::to_bytes(res).await {
-                        Ok(body) => {
-                            if status.is_success() {
-                                match serde_json::from_slice::<T>(&body) {
-                                    Ok(res) => Some(res),
-                                    Err(e) => {
-                                        error!("{} deserialization error {} - {}", endpoint, e, String::from_utf8(body.to_vec()).unwrap());
-                                        None
-                                    }
-                                }
-                            } else {
-                                error!("{} HTTP {} - {}", endpoint, status, String::from_utf8(body.to_vec()).unwrap());
-                                None
-                            }
-                        }
-                        Err(e) => {
-                            error!("{} {}", endpoint, e);
-                            None
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("{} {}", endpoint, e);
-                    None
-                }
+        Ok(Err(e)) => {
+            error!("{} {}", endpoint, e);
+            None
+        }
+        Ok(Ok((status, body))) if !status.is_success() => {
+            error!("{} HTTP {} - {}", endpoint, status, excerpt(&body));
+            None
+        }
+        Ok(Ok((_, body))) => match serde_json::from_slice::<T>(&body) {
+            Ok(res) => Some(res),
+            Err(e) => {
+                error!("{} deserialization error {} - {}", endpoint, e, excerpt(&body));
+                None
             }
         }
     }

@@ -1,23 +1,68 @@
+use futures::StreamExt;
 use log::debug;
 use prometheus::{Counter, Histogram, exponential_buckets, register_histogram, register_counter};
 use crate::docker;
 use crate::Config;
 
 mod trackers {
+    use std::sync::LazyLock;
     use log::debug;
-    use prometheus::{opts, labels, Gauge, register_gauge};
+    use prometheus::{Gauge, GaugeVec, register_gauge_vec};
     use crate::docker;
 
-    macro_rules! unregister {
-        ($($COLLECTOR: expr),+) => {{
-            $(
-                prometheus::unregister(Box::new($COLLECTOR.clone())).unwrap_or(());
-            )+
-        }};
+    // Each metric is registered once, as a vector keyed by a label. Trackers only add and remove label values,
+    // which cannot fail, unlike registering a separate metric per container that collides when a label value is reused.
+    macro_rules! gauge_vec {
+        ($ID: ident, $NAME: expr, $HELP: expr, $LABEL: expr) => {
+            static $ID: LazyLock<GaugeVec> = LazyLock::new(|| register_gauge_vec!($NAME, $HELP, &[$LABEL]).unwrap());
+        };
+    }
+
+    gauge_vec!(CPU_USAGE, "docker_container_cpu_used_total", "Accumulated CPU usage of a container, in unspecified units, averaged for all logical CPUs usable by the container.", "name");
+    gauge_vec!(CPU_CAPACITY, "docker_container_cpu_capacity_total", "All potential CPU usage available to a container, in unspecified units, averaged for all logical CPUs usable by the container. Start point of measurement is undefined - only relative values should be used in analytics.", "name");
+    gauge_vec!(MEMORY_USAGE, "docker_container_memory_used_bytes", "Memory usage of a container.", "name");
+    gauge_vec!(RESTART_COUNT, "docker_container_restart_count", "Number of times the runtime has restarted this container without explicit user action, since the container was last started.", "name");
+    gauge_vec!(RUNNING_STATE, "docker_container_running_state", "Whether the container is running (1), restarting (0.5) or stopped (0).", "name");
+    gauge_vec!(START_TIME, "docker_container_start_time_seconds", "Timestamp indicating when the container was started. Does not get reset by automatic restarts.", "name");
+    gauge_vec!(BYTES_IN, "docker_container_network_in_bytes", "Total bytes received by the container's network interfaces.", "name");
+    gauge_vec!(BYTES_OUT, "docker_container_network_out_bytes", "Total bytes sent by the container's network interfaces.", "name");
+    gauge_vec!(BYTES_READ, "docker_container_disk_read_bytes", "Total bytes read from disk by a container.", "name");
+    gauge_vec!(BYTES_WRITTEN, "docker_container_disk_write_bytes", "Total bytes written to disk by a container.", "name");
+
+    gauge_vec!(VOLUME_SIZE, "docker_volume_size", "Size of a volume in bytes.", "name");
+    gauge_vec!(VOLUME_REF_COUNT, "docker_volume_container_count", "The number of containers using a volume.", "name");
+
+    gauge_vec!(IMAGE_CONTAINER_COUNT, "docker_image_container_count", "The number of containers based on an image.", "tag");
+    gauge_vec!(IMAGE_SIZE, "docker_image_size", "The size of on an image in bytes.", "tag");
+
+    static CONTAINER_METRICS: [&LazyLock<GaugeVec>; 10] = [&CPU_USAGE, &CPU_CAPACITY, &MEMORY_USAGE, &RESTART_COUNT, &RUNNING_STATE, &START_TIME, &BYTES_IN, &BYTES_OUT, &BYTES_READ, &BYTES_WRITTEN];
+    static VOLUME_METRICS: [&LazyLock<GaugeVec>; 2] = [&VOLUME_SIZE, &VOLUME_REF_COUNT];
+    static IMAGE_METRICS: [&LazyLock<GaugeVec>; 2] = [&IMAGE_CONTAINER_COUNT, &IMAGE_SIZE];
+
+    fn remove_series(metrics: &[&LazyLock<GaugeVec>], label: &str) {
+        for m in metrics {
+            m.remove_label_values(&[label]).unwrap_or(());
+        }
+    }
+
+    /// The label a container's metrics are published under. Trackers are matched on it as well as the ID, so a renamed
+    /// container gets a fresh tracker and releases its old name, which a new container may take (e.g. compose recreating a service).
+    pub fn container_label(c: &docker::Container) -> &str {
+        match c.Names.first() {
+            Some(name) if name.trim().len() > 1 => name.trim_start_matches('/'),
+            _ => &c.Id[..12]
+        }
+    }
+
+    /// The label an image's metrics are published under. Tags move between images (e.g. pulling a newer :latest),
+    /// so trackers are matched on it as well as the ID.
+    pub fn image_label(i: &docker::Image) -> &str {
+        i.RepoTags.iter().find(|x| !x.contains("<none>")).unwrap_or(&i.Id)
     }
 
     pub struct ContainerTracker {
         pub id: String,
+        pub label: String,
         cpu_usage: Gauge,
         cpu_capacity: Gauge,
         memory_usage: Gauge,
@@ -32,20 +77,13 @@ mod trackers {
 
     impl ContainerTracker {
         pub fn new(c: docker::Container) -> ContainerTracker {
-            let name = Self::get_display_name(&c);
-            let cpu_usage = register_gauge!(opts!("docker_container_cpu_used_total", "Accumulated CPU usage of a container, in unspecified units, averaged for all logical CPUs usable by the container.", labels! { "name" => name })).unwrap();
-            let cpu_capacity = register_gauge!(opts!("docker_container_cpu_capacity_total", "All potential CPU usage available to a container, in unspecified units, averaged for all logical CPUs usable by the container. Start point of measurement is undefined - only relative values should be used in analytics.", labels! { "name" => name })).unwrap();
-            let memory_usage = register_gauge!(opts!("docker_container_memory_used_bytes", "Memory usage of a container.", labels! { "name" => name })).unwrap();
-            let restart_count = register_gauge!(opts!("docker_container_restart_count", "Number of times the runtime has restarted this container without explicit user action, since the container was last started.", labels! { "name" => name })).unwrap();
-            let running_state = register_gauge!(opts!("docker_container_running_state", "Whether the container is running (1), restarting (0.5) or stopped (0).", labels! { "name" => name })).unwrap();
-            let start_time = register_gauge!(opts!("docker_container_start_time_seconds", "Timestamp indicating when the container was started. Does not get reset by automatic restarts.", labels! { "name" => name })).unwrap();
-            let total_bytes_in = register_gauge!(opts!("docker_container_network_in_bytes", "Total bytes received by the container's network interfaces.", labels! { "name" => name })).unwrap();
-            let total_bytes_out = register_gauge!(opts!("docker_container_network_out_bytes", "Total bytes sent by the container's network interfaces.", labels! { "name" => name })).unwrap();
-            let total_bytes_read = register_gauge!(opts!("docker_container_disk_read_bytes", "Total bytes read from disk by a container.", labels! { "name" => name })).unwrap();
-            let total_bytes_written = register_gauge!(opts!("docker_container_disk_write_bytes", "Total bytes written to disk by a container.", labels! { "name" => name })).unwrap();
-            
+            let label = container_label(&c).to_owned();
+            let [cpu_usage, cpu_capacity, memory_usage, restart_count, running_state, start_time, total_bytes_in, total_bytes_out, total_bytes_read, total_bytes_written] =
+                CONTAINER_METRICS.map(|m| m.with_label_values(&[label.as_str()]));
+
             ContainerTracker {
                 id: c.Id,
+                label,
                 cpu_usage,
                 cpu_capacity,
                 memory_usage,
@@ -56,13 +94,6 @@ mod trackers {
                 total_bytes_out,
                 total_bytes_read,
                 total_bytes_written
-            }
-        }
-
-        fn get_display_name(c: &docker::Container) -> &str {
-            match c.Names.first() {
-                Some(name) if name.trim().len() > 1 => name.trim_start_matches('/'),
-                _ => &c.Id[..12]
             }
         }
 
@@ -88,12 +119,12 @@ mod trackers {
             let stats = docker::get_container_stats(&self.id).await?;
             self.cpu_usage.set(stats.cpu_stats.cpu_usage.total_usage as f64);
             self.cpu_capacity.set(stats.cpu_stats.system_cpu_usage as f64);
-            
+
             let tmp = stats.memory_stats.stats
                 .get("total_inactive_file").copied()
                 .or_else(|| stats.memory_stats.stats.get("inactive_file").copied())
                 .unwrap_or_default();
-            
+
             self.memory_usage.set((stats.memory_stats.usage - tmp) as f64);
 
             self.total_bytes_in.set(stats.networks.iter().map(|kvp| kvp.1.rx_bytes).sum::<u64>() as f64);
@@ -108,9 +139,8 @@ mod trackers {
 
     impl Drop for ContainerTracker {
         fn drop(&mut self) {
-            debug!("Dropping container tracker {}", self.id);
-            unregister!(self.cpu_usage, self.cpu_capacity, self.memory_usage, self.restart_count, self.running_state, self.start_time,
-                self.total_bytes_in, self.total_bytes_out, self.total_bytes_read, self.total_bytes_written);
+            debug!("Dropping container tracker {} ({})", self.id, self.label);
+            remove_series(&CONTAINER_METRICS, &self.label);
         }
     }
 
@@ -122,10 +152,9 @@ mod trackers {
 
     impl VolumeTracker {
         pub fn new(v: docker::Volume) -> VolumeTracker {
-            let size = register_gauge!(opts!("docker_volume_size", "Size of a volume in bytes.", labels! { "name" => &v.Name })).unwrap();
-            let ref_count = register_gauge!(opts!("docker_volume_container_count", "The number of containers using a volume.", labels! { "name" => &v.Name })).unwrap();
-            
-            let s = VolumeTracker {  
+            let [size, ref_count] = VOLUME_METRICS.map(|m| m.with_label_values(&[v.Name.as_str()]));
+
+            let s = VolumeTracker {
                 name: v.Name,
                 size,
                 ref_count
@@ -144,24 +173,25 @@ mod trackers {
     impl Drop for VolumeTracker {
         fn drop(&mut self) {
             debug!("Dropping volume tracker {}", self.name);
-            unregister!(self.size, self.ref_count);
+            remove_series(&VOLUME_METRICS, &self.name);
         }
     }
 
     pub struct ImageTracker {
         pub id: String,
+        pub label: String,
         container_count: Gauge,
         size: Gauge
     }
 
     impl ImageTracker {
         pub fn new(i: docker::Image) -> ImageTracker {
-            let tag = i.RepoTags.iter().find(|x| !x.contains("<none>")).unwrap_or(&i.Id);
-            let container_count = register_gauge!(opts!("docker_image_container_count", "The number of containers based on an image.", labels! { "tag" => tag })).unwrap();
-            let size = register_gauge!(opts!("docker_image_size", "The size of on an image in bytes.", labels! { "tag" => tag })).unwrap();
+            let label = image_label(&i).to_owned();
+            let [container_count, size] = IMAGE_METRICS.map(|m| m.with_label_values(&[label.as_str()]));
 
             let s = ImageTracker {
                 id: i.Id,
+                label,
                 container_count,
                 size
             };
@@ -178,13 +208,16 @@ mod trackers {
 
     impl Drop for ImageTracker {
         fn drop(&mut self) {
-            debug!("Dropping image tracker {}", self.id);
-            unregister!(self.size, self.container_count);
+            debug!("Dropping image tracker {} ({})", self.id, self.label);
+            remove_series(&IMAGE_METRICS, &self.label);
         }
     }
 }
 
 use trackers::*;
+
+// How many containers are queried at once; each takes up to two sequential requests, so this also caps open Docker sockets
+const MAX_CONCURRENT_CONTAINER_QUERIES: usize = 8;
 
 pub struct Collector {
     probe_duration: Histogram,
@@ -221,7 +254,8 @@ impl Collector {
 
         match res {
             Some((listed_containers, listed_volumes, listed_images)) => {
-                self.container_trackers.retain(|tracker| listed_containers.iter().any(|c| tracker.id == c.Id));
+                // Dropping stale trackers before adding new ones frees their labels for reuse within the same pass
+                self.container_trackers.retain(|tracker| listed_containers.iter().any(|c| tracker.id == c.Id && tracker.label == container_label(c)));
 
                 for c in listed_containers {
                     if !self.container_trackers.iter().any(|tracker| tracker.id == c.Id) {
@@ -231,11 +265,14 @@ impl Collector {
                 }
 
                 // Containers that are removed after the list call, but before the update below, are cleaned up next time
-                let update_results = futures::future::join_all(self.container_trackers.iter().map(trackers::ContainerTracker::update)).await;
+                let failures = futures::stream::iter(self.container_trackers.iter().map(ContainerTracker::update))
+                    .buffer_unordered(MAX_CONCURRENT_CONTAINER_QUERIES)
+                    .filter(|x| futures::future::ready(x.is_none()))
+                    .count()
+                    .await;
 
-                match update_results.iter().filter(|x| x.is_none()).count() {
-                    x if x > 0 => self.probe_failures.inc_by(x as f64),
-                    _ => ()
+                if failures > 0 {
+                    self.probe_failures.inc_by(failures as f64);
                 }
 
                 if config.collect_volume_metrics {
@@ -253,7 +290,7 @@ impl Collector {
                 }
 
                 if config.collect_image_metrics {
-                    self.image_trackers.retain(|tracker| listed_images.iter().any(|i| tracker.id == i.Id));
+                    self.image_trackers.retain(|tracker| listed_images.iter().any(|i| tracker.id == i.Id && tracker.label == image_label(i)));
 
                     for i in listed_images {
                         match self.image_trackers.iter().find(|tracker| tracker.id == i.Id) {
