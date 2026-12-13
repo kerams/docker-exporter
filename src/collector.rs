@@ -21,6 +21,8 @@ mod trackers {
     gauge_vec!(CPU_USAGE, "docker_container_cpu_used_total", "Accumulated CPU usage of a container, in unspecified units, averaged for all logical CPUs usable by the container.", "name");
     gauge_vec!(CPU_CAPACITY, "docker_container_cpu_capacity_total", "All potential CPU usage available to a container, in unspecified units, averaged for all logical CPUs usable by the container. Start point of measurement is undefined - only relative values should be used in analytics.", "name");
     gauge_vec!(MEMORY_USAGE, "docker_container_memory_used_bytes", "Memory usage of a container.", "name");
+    gauge_vec!(MEMORY_ANON, "docker_container_memory_anon_bytes", "Anonymous memory of a container (heap, stacks), excluding the page cache.", "name");
+    gauge_vec!(MEMORY_SHMEM, "docker_container_memory_shmem_bytes", "Shared memory of a container (tmpfs, /dev/shm, SysV and POSIX shared memory), not included in the anonymous memory.", "name");
     gauge_vec!(RESTART_COUNT, "docker_container_restart_count", "Number of times the runtime has restarted this container without explicit user action, since the container was last started.", "name");
     gauge_vec!(RUNNING_STATE, "docker_container_running_state", "Whether the container is running (1), restarting (0.5) or stopped (0).", "name");
     gauge_vec!(START_TIME, "docker_container_start_time_seconds", "Timestamp indicating when the container was started. Does not get reset by automatic restarts.", "name");
@@ -35,7 +37,7 @@ mod trackers {
     gauge_vec!(IMAGE_CONTAINER_COUNT, "docker_image_container_count", "The number of containers based on an image.", "tag");
     gauge_vec!(IMAGE_SIZE, "docker_image_size", "The size of on an image in bytes.", "tag");
 
-    static CONTAINER_METRICS: [&LazyLock<GaugeVec>; 10] = [&CPU_USAGE, &CPU_CAPACITY, &MEMORY_USAGE, &RESTART_COUNT, &RUNNING_STATE, &START_TIME, &BYTES_IN, &BYTES_OUT, &BYTES_READ, &BYTES_WRITTEN];
+    static CONTAINER_METRICS: [&LazyLock<GaugeVec>; 12] = [&CPU_USAGE, &CPU_CAPACITY, &MEMORY_USAGE, &MEMORY_ANON, &MEMORY_SHMEM, &RESTART_COUNT, &RUNNING_STATE, &START_TIME, &BYTES_IN, &BYTES_OUT, &BYTES_READ, &BYTES_WRITTEN];
     static VOLUME_METRICS: [&LazyLock<GaugeVec>; 2] = [&VOLUME_SIZE, &VOLUME_REF_COUNT];
     static IMAGE_METRICS: [&LazyLock<GaugeVec>; 2] = [&IMAGE_CONTAINER_COUNT, &IMAGE_SIZE];
 
@@ -66,6 +68,8 @@ mod trackers {
         cpu_usage: Gauge,
         cpu_capacity: Gauge,
         memory_usage: Gauge,
+        memory_anon: Gauge,
+        memory_shmem: Gauge,
         restart_count: Gauge,
         running_state: Gauge,
         start_time: Gauge,
@@ -78,7 +82,7 @@ mod trackers {
     impl ContainerTracker {
         pub fn new(c: docker::Container) -> ContainerTracker {
             let label = container_label(&c).to_owned();
-            let [cpu_usage, cpu_capacity, memory_usage, restart_count, running_state, start_time, total_bytes_in, total_bytes_out, total_bytes_read, total_bytes_written] =
+            let [cpu_usage, cpu_capacity, memory_usage, memory_anon, memory_shmem, restart_count, running_state, start_time, total_bytes_in, total_bytes_out, total_bytes_read, total_bytes_written] =
                 CONTAINER_METRICS.map(|m| m.with_label_values(&[label.as_str()]));
 
             ContainerTracker {
@@ -87,6 +91,8 @@ mod trackers {
                 cpu_usage,
                 cpu_capacity,
                 memory_usage,
+                memory_anon,
+                memory_shmem,
                 restart_count,
                 running_state,
                 start_time,
@@ -113,6 +119,8 @@ mod trackers {
 
             if !inspect.State.Running {
                 self.memory_usage.set(0.);
+                self.memory_anon.set(0.);
+                self.memory_shmem.set(0.);
                 return Some(());
             }
 
@@ -120,12 +128,13 @@ mod trackers {
             self.cpu_usage.set(stats.cpu_stats.cpu_usage.total_usage as f64);
             self.cpu_capacity.set(stats.cpu_stats.system_cpu_usage as f64);
 
-            let tmp = stats.memory_stats.stats
-                .get("total_inactive_file").copied()
-                .or_else(|| stats.memory_stats.stats.get("inactive_file").copied())
-                .unwrap_or_default();
+            // cgroup v1 reports hierarchical totals with a total_ prefix, cgroup v2 reports plain memory.stat keys
+            let mem_stat = |v1: &str, v2: &str| stats.memory_stats.stats.get(v1).or_else(|| stats.memory_stats.stats.get(v2)).copied().unwrap_or_default();
 
-            self.memory_usage.set((stats.memory_stats.usage - tmp) as f64);
+            // The usage and memory.stat values are not read atomically, so inactive_file may exceed usage
+            self.memory_usage.set(stats.memory_stats.usage.saturating_sub(mem_stat("total_inactive_file", "inactive_file")) as f64);
+            self.memory_anon.set(mem_stat("total_rss", "anon") as f64);
+            self.memory_shmem.set(mem_stat("total_shmem", "shmem") as f64);
 
             self.total_bytes_in.set(stats.networks.iter().map(|kvp| kvp.1.rx_bytes).sum::<u64>() as f64);
             self.total_bytes_out.set(stats.networks.iter().map(|kvp| kvp.1.tx_bytes).sum::<u64>() as f64);
