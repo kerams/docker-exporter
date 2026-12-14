@@ -71,6 +71,14 @@ Unix socket only. Requires that the minimum supported API version of your Docker
 
   Labels: name
 
+- `docker_container_memory_anon_bytes` - Anonymous memory of a container (heap, stacks), excluding the page cache.
+
+  Labels: name
+
+- `docker_container_memory_shmem_bytes` - Shared memory of a container (tmpfs, /dev/shm, SysV and POSIX shared memory), not included in the anonymous memory.
+
+  Labels: name
+
 - `docker_container_memory_used_bytes` - Memory usage of a container.
 
   Labels: name
